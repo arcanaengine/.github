@@ -61,12 +61,134 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
 
-      - name: Card contract
+      # The engine checks its own cards inside `npm run check` (the Types step).
+      # A spread has no cards folder, so there is nothing more to run here.
+
+      - name: Find the built site
+        id: site
+        if: steps.node.outputs.present == 'true'
         run: |
-          if [ -d cards ]; then
-            echo "::warning::Card contract check not written yet (CARD-CONTRACT.md). Added with the first card."
+          page=$(find . -path ./node_modules -prune -o -type f -path '*/dist/index.html' -print | grep -v node_modules | head -n 1)
+          if [ -n "$page" ]; then
+            echo "dir=$(dirname "$page")" >> "$GITHUB_OUTPUT"
           else
-            echo "No cards folder: nothing to check."
+            echo "No built site found: page checks skipped."
           fi
 
-      # Accessibility and Speed are added once the showroom exists.
+      # Opens every built page in a real browser (REQUIREMENTS.md R4, R6, R8,
+      # R17): accessibility to WCAG 2.2 AA plus 7:1 text contrast, every image
+      # real and loading, page weight under 1 MB, and no sideways scrolling at
+      # six screen widths. The speed score is added once the showroom exists.
+      - name: Page checks (accessibility, images, weight, widths)
+        if: steps.site.outputs.dir != ''
+        env:
+          SITE_DIR: ${{ steps.site.outputs.dir }}
+        run: |
+          site="$(cd "$SITE_DIR" && pwd)"
+          mkdir -p "$RUNNER_TEMP/site-checks" && cd "$RUNNER_TEMP/site-checks"
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund playwright@1 axe-core@4
+          npx playwright install --with-deps chromium
+          cat > site-checks.mjs <<'SCRIPT'
+          // Opens every built page in a real browser and checks what a visitor gets.
+          // Usage: node site-checks.mjs <folder with the built site>
+          import { createServer } from "node:http";
+          import { readFileSync, existsSync, statSync, readdirSync } from "node:fs";
+          import { join, extname, relative, sep } from "node:path";
+          import { createRequire } from "node:module";
+
+          const require = createRequire(import.meta.url);
+          const { chromium } = require("playwright");
+          const axeSource = readFileSync(require.resolve("axe-core/axe.min.js"), "utf8");
+
+          const root = process.argv[2];
+          // The screen widths every page must fit without sideways scrolling (R4).
+          const widths = [320, 375, 768, 1024, 1440, 2560];
+          // The most one page may weigh, counting everything it loads (R17).
+          const maxPageBytes = 1_000_000;
+          // Stand-in image services. A real site never loads from these (R6).
+          const placeholderHosts = /placehold\.co|placeholder\.com|picsum\.photos|placekitten|dummyimage\.com|lorempixel|loremflickr|placeimg/i;
+          const types = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".avif": "image/avif", ".xml": "application/xml", ".txt": "text/plain", ".webmanifest": "application/manifest+json", ".woff2": "font/woff2", ".ico": "image/x-icon" };
+
+          // Serves the built files the way a static host does.
+          const server = createServer((request, response) => {
+            let file = join(root, decodeURIComponent(new URL(request.url, "http://x").pathname));
+            if (existsSync(file) && statSync(file).isDirectory()) file = join(file, "index.html");
+            const found = existsSync(file) && file.startsWith(root);
+            if (!found) file = join(root, "404.html");
+            response.writeHead(found ? 200 : 404, { "content-type": types[extname(file)] ?? "application/octet-stream" });
+            response.end(existsSync(file) ? readFileSync(file) : "Not found");
+          });
+          await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+          const origin = `http://127.0.0.1:${server.address().port}`;
+
+          // Every .html file is a page. dist/about/index.html is /about/.
+          function pages(folder) {
+            return readdirSync(folder, { withFileTypes: true }).flatMap((entry) => {
+              const path = join(folder, entry.name);
+              if (entry.isDirectory()) return pages(path);
+              if (!entry.name.endsWith(".html")) return [];
+              const address = "/" + relative(root, path).split(sep).join("/");
+              return [address.replace(/index\.html$/, "")];
+            });
+          }
+
+          const problems = [];
+          const browser = await chromium.launch();
+          for (const address of pages(root).sort()) {
+            const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+            let bytes = 0;
+            const outside = new Set();
+            page.on("response", async (response) => {
+              if (!response.url().startsWith(origin)) outside.add(new URL(response.url()).host);
+              bytes += (await response.body().catch(() => Buffer.alloc(0))).length;
+            });
+            await page.goto(origin + address, { waitUntil: "networkidle" });
+            const fail = (message) => problems.push(`${address}: ${message}`);
+
+            // Accessibility: WCAG 2.2 A and AA, plus the 7:1 text contrast Arcana asks for (R8).
+            await page.evaluate(axeSource);
+            const results = await page.evaluate(() =>
+              window.axe.run(document, {
+                runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"] },
+                rules: { "color-contrast-enhanced": { enabled: true } },
+              }),
+            );
+            for (const found of results.violations) {
+              if (found.impact === "minor" || found.impact === "moderate") continue;
+              fail(`accessibility: ${found.help} (${found.id}), ${found.nodes.length} place(s), first: ${found.nodes[0].target.join(" ")}`);
+            }
+
+            // Images: each one loads, is real, and says what it shows (R6).
+            const images = await page.evaluate(() =>
+              [...document.images].map((image) => ({ src: image.currentSrc || image.src, loaded: image.complete && image.naturalWidth > 0, hasAlt: image.hasAttribute("alt") })),
+            );
+            for (const image of images) {
+              if (!image.loaded) fail(`image doesn't load: ${image.src}`);
+              if (!image.hasAlt) fail(`image has no alt text setting: ${image.src}`);
+              if (placeholderHosts.test(image.src)) fail(`image comes from a placeholder service: ${image.src}`);
+            }
+            for (const host of outside) if (placeholderHosts.test(host)) fail(`loads from a placeholder service: ${host}`);
+
+            // Weight: everything the page loads, together (R17).
+            if (bytes > maxPageBytes) fail(`weighs ${(bytes / 1_000_000).toFixed(2)} MB, over the 1 MB budget`);
+
+            // Widths: no sideways scrolling at any of the six sizes (R4).
+            for (const width of widths) {
+              await page.setViewportSize({ width, height: 800 });
+              const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+              if (overflow > 1) fail(`scrolls sideways by ${overflow}px at ${width}px wide`);
+            }
+            console.log(`Checked ${address} (${(bytes / 1000).toFixed(0)} KB)`);
+            await page.close();
+          }
+          await browser.close();
+          server.close();
+
+          if (problems.length) {
+            console.error(`\n${problems.length} problem(s):\n` + problems.map((line) => `- ${line}`).join("\n"));
+            process.exit(1);
+          }
+          console.log("\nEvery page passed: accessibility, images, weight and screen widths.");
+          SCRIPT
+          node site-checks.mjs "$site"
