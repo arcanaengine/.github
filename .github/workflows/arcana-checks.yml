@@ -186,6 +186,7 @@ jobs:
             await page.close();
           }
           await browser.close();
+          server.closeAllConnections();
           server.close();
 
           if (problems.length) {
@@ -193,5 +194,7 @@ jobs:
             process.exit(1);
           }
           console.log("\nEvery page passed: accessibility, images, weight and screen widths.");
+          // Stop here even if a connection to the little server is still open.
+          process.exit(0);
           SCRIPT
           node site-checks.mjs "$site"
