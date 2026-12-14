@@ -5,6 +5,13 @@ name: Arcana checks
 
 on:
   workflow_call:
+    secrets:
+      # Read-only token (read:packages) for installing @arcanaengine packages
+      # from GitHub Packages. Optional: the engine itself installs from its
+      # own workspaces and doesn't pass it. Callers in another organization
+      # must pass it by name; `secrets: inherit` doesn't cross organizations.
+      NODE_AUTH_TOKEN:
+        required: false
 
 permissions:
   contents: read
@@ -37,6 +44,8 @@ jobs:
       - name: Install
         if: steps.node.outputs.present == 'true'
         run: npm ci
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
 
       - name: Build
         if: steps.node.outputs.present == 'true'
@@ -49,6 +58,8 @@ jobs:
       - name: Security audit
         if: steps.node.outputs.present == 'true'
         run: npm audit --audit-level=high
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
 
       - name: Card contract
         run: |
