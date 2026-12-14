@@ -143,7 +143,10 @@ jobs:
               if (!response.url().startsWith(origin)) outside.add(new URL(response.url()).host);
               bytes += (await response.body().catch(() => Buffer.alloc(0))).length;
             });
-            await page.goto(origin + address, { waitUntil: "networkidle" });
+            await page.goto(origin + address, { waitUntil: "load" });
+          // Give late requests a moment, but don't wait forever: a human check
+          // widget keeps talking to its server for as long as the page is open.
+          await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
             const fail = (message) => problems.push(`${address}: ${message}`);
 
             // Accessibility: WCAG 2.2 A and AA, plus the 7:1 text contrast Arcana asks for (R8).
